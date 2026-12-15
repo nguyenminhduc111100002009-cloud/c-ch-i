@@ -1,0 +1,140 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tìm các dự án (zip hoặc thư mục có settings.gradle)
+        id: find
+        run: |
+          items=()
+          for z in *.zip; do
+            [ -f "$z" ] && items+=("$z")
+          done
+          while read -r s; do
+            items+=("$(dirname "$s")")
+          done < <(find . -maxdepth 2 \( -name settings.gradle -o -name settings.gradle.kts \) -not -path './.git/*' -not -path '*/build/*')
+          if [ ${#items[@]} -eq 0 ]; then
+            echo "Không tìm thấy dự án nào (cần file .zip hoặc thư mục có settings.gradle)"
+            exit 1
+          fi
+          arr=$(printf '%s\n' "${items[@]}" | jq -R . | jq -sc .)
+          echo "Dự án tìm thấy: $arr"
+          echo "matrix=$(jq -nc --argjson a "$arr" '{src:$a}')" >> "$GITHUB_OUTPUT"
+
+      - name: Tạo khóa ký dùng chung (chỉ tạo một lần)
+        run: |
+          mkdir -p keystore
+          if [ ! -f keystore/shared.jks ]; then
+            keytool -genkeypair -keystore keystore/shared.jks -alias app \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android123 -keypass android123 \
+              -dname "CN=Shared, O=Personal, C=VN"
+            git config user.name "github-actions"
+            git config user.email "actions@github.com"
+            git add keystore/shared.jks
+            git commit -m "Add shared signing key [skip ci]"
+            git push
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keystore
+          path: keystore/shared.jks
+
+  build:
+    needs: detect
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.detect.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: keystore
+          path: keystore
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build và ký APK
+        id: build
+        env:
+          SRC: ${{ matrix.src }}
+        run: |
+          set -e
+          if [ "$SRC" = "." ]; then
+            NAME="${GITHUB_REPOSITORY#*/}"
+          else
+            NAME="$(basename "$SRC" .zip | tr -c 'A-Za-z0-9_\n-' '_')"
+          fi
+
+          if [[ "$SRC" == *.zip ]]; then
+            mkdir -p "$RUNNER_TEMP/proj"
+            unzip -qo "$SRC" -d "$RUNNER_TEMP/proj"
+            S="$(find "$RUNNER_TEMP/proj" -maxdepth 3 \( -name settings.gradle -o -name settings.gradle.kts \) | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)"
+            [ -n "$S" ] || { echo "Không thấy settings.gradle trong $SRC"; exit 1; }
+            ROOT="$(dirname "$S")"
+          else
+            ROOT="$SRC"
+          fi
+          echo "Dự án: $NAME, thư mục gốc: $ROOT"
+          cd "$ROOT"
+
+          # Dự án dùng MediaPipe thì tự tải model nhận diện tay
+          if grep -qs mediapipe app/build.gradle app/build.gradle.kts && [ ! -f app/src/main/assets/hand_landmarker.task ]; then
+            mkdir -p app/src/main/assets
+            curl -fL -o app/src/main/assets/hand_landmarker.task \
+              https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+          fi
+
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon assembleDebug
+          else
+            gradle --no-daemon assembleDebug
+          fi
+
+          APK="$(find . -path '*build/outputs/apk/debug/*.apk' | head -1)"
+          [ -n "$APK" ] || { echo "Không tạo được APK"; exit 1; }
+
+          SIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
+          "$SIGNER" sign --ks "$GITHUB_WORKSPACE/keystore/shared.jks" \
+            --ks-key-alias app --ks-pass pass:android123 --key-pass pass:android123 \
+            --out "$GITHUB_WORKSPACE/$NAME.apk" "$APK"
+
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.name }}-apk
+          path: ${{ steps.build.outputs.name }}.apk
+
+      - name: Đăng APK lên Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.build.outputs.name }}
+        run: |
+          gh release create "$NAME-${{ github.run_number }}" "$NAME.apk" \
+            --title "$NAME #${{ github.run_number }}" \
+            --notes "APK $NAME build tự động" \
+            --target "$GITHUB_SHA"
